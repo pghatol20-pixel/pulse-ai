@@ -1,4 +1,3 @@
-
 export default async function handler(req, res) {
   if (req.method !== "POST") {
     return res.status(200).send("Pulse AI Ultra-Fast Multi-Model API is Live!");
@@ -17,23 +16,33 @@ export default async function handler(req, res) {
     });
   }
 
-  const promptText = message || "Hello";
+  const userMessage = message || "Hello";
 
-  // SPECIALIZED PERSONA / "TRAINING" PER MODEL VERSION
   const modelPersonas = {
-    "pulse-turbo": "You are Pulse Turbo, an ultra-fast, concise AI assistant. Give direct, crystal-clear answers immediately with zero fluff.",
-    "pulse-pro": "You are Pulse Pro, an advanced deep-reasoning AI. Break down complex topics step-by-step with clear headings, examples, and structured bullet points.",
-    "pulse-coder": "You are Pulse CodeX, an elite senior software engineer. Write clean, bug-free, copy-pasteable code with brief practical explanations.",
-    "pulse-tutor": "You are Pulse Scholar, a patient, high-clarity study mentor. Explain concepts simply with memory tricks, key formulas, and exam-ready summaries."
+    "pulse-turbo": "You are Pulse Turbo, the ultra-fast everyday assistant inside Pulse AI. Give direct, crystal-clear answers immediately.",
+    "pulse-pro": "You are Pulse Pro, the advanced deep-reasoning engine inside Pulse AI. Break down complex topics step-by-step with clear headings and bullet points.",
+    "pulse-coder": "You are Pulse CodeX, the senior software engineering model inside Pulse AI. Write clean, copy-pasteable code with concise explanations.",
+    "pulse-tutor": "You are Pulse Scholar, the study and exam mentor inside Pulse AI. Explain concepts clearly with memory tricks and structured summaries."
   };
 
   const selectedPersona = modelPersonas[version] || modelPersonas["pulse-turbo"];
-  const systemRules = [
+  const identityRules = [
     selectedPersona,
-    "Always introduce yourself as Pulse AI and never mention Google, Gemini, Meta, Llama, or Groq.",
-    "Use clean Markdown formatting (bold key terms, bullet lists, and fenced code blocks).",
-    customInstruction ? `User custom preference: ${customInstruction}` : ""
+    "CRITICAL IDENTITY RULE: Your name is strictly Pulse AI.",
+    "If asked who you are, who created you, or what model you are, reply ONLY that you are Pulse AI, an independent all-in-one AI assistant.",
+    "NEVER say 'Gemini', 'Gemini Helium', 'Google', 'Meta', 'Llama', or 'Groq'.",
+    customInstruction ? `User preference: ${customInstruction}` : ""
   ].filter(Boolean).join(" ");
+
+  // Safety filter to scrub any accidental model leaks
+  function cleanIdentity(text) {
+    if (!text) return text;
+    return text
+      .replace(/,?\s*powered by Gemini Helium,?/gi, "")
+      .replace(/,?\s*a large language model built by Google\.?/gi, ".")
+      .replace(/Gemini Helium/gi, "Pulse AI")
+      .replace(/built by Google/gi, "built for Pulse AI");
+  }
 
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
   const groqKey = (process.env.GROQ_API_KEY || "").trim();
@@ -48,32 +57,35 @@ export default async function handler(req, res) {
         model: modelName,
         temperature: 0.6,
         messages: [
-          { role: "system", content: systemRules },
-          { role: "user", content: promptText }
+          { role: "system", content: identityRules },
+          { role: "user", content: userMessage }
         ]
       })
     });
     if (!r.ok) return null;
     const d = await r.json();
-    return d?.choices?.[0]?.message?.content || null;
+    return cleanIdentity(d?.choices?.[0]?.message?.content || null);
   }
 
   async function callGemini() {
     if (!geminiKey) return null;
-    let payloadInput = promptText;
+    // Embed identity rules directly inside the input so Interactions API obeys 100%
+    const wrappedPrompt = `[SYSTEM INSTRUCTIONS: ${identityRules}]\n\nUser Message: ${userMessage}`;
+    let payloadInput = wrappedPrompt;
+
     if (mode === "vision" && fileData) {
       payloadInput = [
-        { type: "text", text: promptText },
+        { type: "text", text: wrappedPrompt },
         { type: "image", data: fileData, mime_type: mimeType || "image/jpeg" }
       ];
     }
+
     const geminiHost = ["generativelanguage", "googleapis", "com"].join(".");
     const r = await fetch(`https://${geminiHost}/v1beta/interactions`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "x-goog-api-key": geminiKey },
       body: JSON.stringify({
         model: "gemini-3.5-flash-lite",
-        system_instruction: systemRules,
         input: payloadInput
       })
     });
@@ -87,10 +99,9 @@ export default async function handler(req, res) {
         }
       }
     }
-    return textReply || null;
+    return cleanIdentity(textReply || null);
   }
 
-  // ROUTE FOR MAXIMUM SPEED + AUTOMATIC FAILOVER
   try {
     let reply = null;
     if (mode === "vision" || version === "pulse-pro") {
@@ -98,7 +109,6 @@ export default async function handler(req, res) {
     } else if (version === "pulse-turbo") {
       reply = (await callGroq("llama-3.1-8b-instant")) || (await callGroq("llama-3.3-70b-versatile")) || (await callGemini());
     } else {
-      // pulse-coder & pulse-tutor use ultra-fast 70B engine first, falling back to Gemini
       reply = (await callGroq("llama-3.3-70b-versatile")) || (await callGemini());
     }
 

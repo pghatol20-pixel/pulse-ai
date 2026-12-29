@@ -1,9 +1,9 @@
 export default async function handler(req, res) {
   if (req.method !== "POST") {
-    return res.status(200).send("Pulse AI Dual-Engine API (Gemini + Groq Failover) is Live!");
+    return res.status(200).send("Pulse AI Custom Engine API is Live!");
   }
 
-  const { mode, message, prompt, fileData, mimeType } = req.body || {};
+  const { mode, version, message, prompt, fileData, mimeType, customInstruction } = req.body || {};
 
   // 1. HD IMAGE GENERATION MODE
   if (mode === "image") {
@@ -20,85 +20,78 @@ export default async function handler(req, res) {
   const systemRules = [
     "You are Pulse AI, an elite all-in-one AI assistant.",
     "Always introduce yourself as Pulse AI and never mention Google, Gemini, Meta, Llama, or Groq.",
-    "Format every answer cleanly using short paragraphs, bold key terms, bullet points, and code blocks."
-  ].join(" ");
+    "Format every answer cleanly using short paragraphs, bold key terms, bullet points, and code blocks.",
+    customInstruction ? `User preference: ${customInstruction}` : ""
+  ].filter(Boolean).join(" ");
 
   const geminiKey = (process.env.GEMINI_API_KEY || "").trim();
   const groqKey = (process.env.GROQ_API_KEY || "").trim();
 
-  // 2. TRY PRIMARY ENGINE: GEMINI (Handles Chat & Photo Vision)
-  if (geminiKey) {
-    try {
-      let payloadInput = promptText;
-      if (mode === "vision" && fileData) {
-        payloadInput = [
-          { type: "text", text: promptText },
-          { type: "image", data: fileData, mime_type: mimeType || "image/jpeg" }
-        ];
-      }
-
-      const geminiHost = ["generativelanguage", "googleapis", "com"].join(".");
-      const geminiRes = await fetch(`https://${geminiHost}/v1beta/interactions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": geminiKey
-        },
-        body: JSON.stringify({
-          model: "gemini-3.5-flash-lite",
-          system_instruction: systemRules,
-          input: payloadInput
-        })
-      });
-
-      if (geminiRes.ok) {
-        const result = await geminiRes.json();
-        let textReply = "";
-        for (const s of result?.steps || []) {
-          if (s.type === "model_output") {
-            for (const c of s.content || []) {
-              if (c.type === "text") textReply += c.text;
-            }
-          }
-        }
-        if (textReply) {
-          return res.status(200).json({ reply: textReply });
+  async function callGemini() {
+    if (!geminiKey) return null;
+    let payloadInput = promptText;
+    if (mode === "vision" && fileData) {
+      payloadInput = [
+        { type: "text", text: promptText },
+        { type: "image", data: fileData, mime_type: mimeType || "image/jpeg" }
+      ];
+    }
+    const geminiHost = ["generativelanguage", "googleapis", "com"].join(".");
+    const r = await fetch(`https://${geminiHost}/v1beta/interactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "x-goog-api-key": geminiKey },
+      body: JSON.stringify({
+        model: "gemini-3.5-flash-lite",
+        system_instruction: systemRules,
+        input: payloadInput
+      })
+    });
+    if (!r.ok) return null;
+    const result = await r.json();
+    let textReply = "";
+    for (const s of result?.steps || []) {
+      if (s.type === "model_output") {
+        for (const c of s.content || []) {
+          if (c.type === "text") textReply += c.text;
         }
       }
-      // If Gemini hits rate limit (429) or fails, code automatically falls through to Groq below!
-    } catch (e) {
-      // Silently move to Groq backup
     }
+    return textReply || null;
   }
 
-  // 3. AUTOMATIC BACKUP ENGINE: GROQ (Ultra-Fast Llama 3.3 70B)
-  if (groqKey && mode !== "vision") {
-    try {
-      const groqHost = ["api", "groq", "com"].join(".");
-      const groqRes = await fetch(`https://${groqHost}/openai/v1/chat/completions`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Authorization": `Bearer ${groqKey}`
-        },
-        body: JSON.stringify({
-          model: "llama-3.3-70b-versatile",
-          messages: [
-            { role: "system", content: systemRules },
-            { role: "user", content: promptText }
-          ]
-        })
-      });
-
-      const groqData = await groqRes.json();
-      const groqReply = groqData?.choices?.[0]?.message?.content;
-      if (groqReply) {
-        return res.status(200).json({ reply: groqReply });
-      }
-    } catch (err) {
-      return res.status(500).json({ reply: "Backup engine busy. Please try again in a few seconds." });
-    }
+  async function callGroq() {
+    if (!groqKey || mode === "vision") return null;
+    const groqHost = ["api", "groq", "com"].join(".");
+    const r = await fetch(`https://${groqHost}/openai/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${groqKey}` },
+      body: JSON.stringify({
+        model: "llama-3.3-70b-versatile",
+        messages: [
+          { role: "system", content: systemRules },
+          { role: "user", content: promptText }
+        ]
+      })
+    });
+    if (!r.ok) return null;
+    const d = await r.json();
+    return d?.choices?.[0]?.message?.content || null;
   }
 
-  return res.status(500).json({ reply: "High traffic right now. Please try again in a moment." });
+  // ROUTE BASED ON USER'S SELECTED PULSE VERSION (WITH AUTOMATIC FAILOVER)
+  try {
+    let reply = null;
+    if (version === "pulse-turbo" && mode !== "vision") {
+      reply = (await callGroq()) || (await callGemini());
+    } else {
+      reply = (await callGemini()) || (await callGroq());
+    }
+
+    if (reply) {
+      return res.status(200).json({ reply });
+    }
+    return res.status(500).json({ reply: "High traffic right now. Please try again in a moment." });
+  } catch (err) {
+    return res.status(500).json({ reply: "Server Error: " + err.message });
+  }
 }
